@@ -74,6 +74,16 @@ pub fn derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         Data::Struct(ref data) => match data.fields {
             Fields::Named(ref fields) => {
                 let input_fields = &fields.named;
+                // Validate up front, as errors emitted inside the generated struct body are
+                // reported as unparsable tokens rather than the actual error.
+                let errors = input_fields
+                    .iter()
+                    .filter_map(|f| is_flatten_field(f).err())
+                    .map(|e| e.into_compile_error())
+                    .collect::<Vec<_>>();
+                if !errors.is_empty() {
+                    return proc_macro::TokenStream::from(quote!(#(#errors)*));
+                }
                 config_fields = make_fields_optional(input_fields);
                 merge_method = struct_merge_method(config_ident, input_fields);
                 config_merge_method = struct_config_merge_method(input_fields);
@@ -187,42 +197,81 @@ fn make_fields_optional(fields: &Punctuated<Field, Comma>) -> TokenStream {
                 std::collections::BTreeMap<std::string::String, std::string::String>
             );
         }
-        if is_subcommand_field(f).expect("Failed to check if subcommand field is field") {
-            let ty = make_subcommand_ty(strip_optional_wrapper_if_present(f).unwrap_or(&f.ty));
+
+        let is_flatten = match is_flatten_field(f) {
+            Ok(b) => b,
+            Err(e) => return e.into_compile_error(),
+        };
+
+        if is_flatten {
+            // Flattened args are flattened in the config too, so the config mirrors the CLI.
+            let ty = match make_config_ty(&f.ty) {
+                Ok(ty) => ty,
+                Err(e) => return e.into_compile_error(),
+            };
             optional_fields.push(quote_spanned!(f.span()=>
                 #[serde(flatten)]
+                pub #name: #ty
+            ))
+        } else if is_subcommand_field(f).expect("Failed to check if subcommand field is field") {
+            let ty = match make_config_ty(strip_optional_wrapper_if_present(f).unwrap_or(&f.ty)) {
+                Ok(ty) => ty,
+                Err(e) => return e.into_compile_error(),
+            };
+            optional_fields.push(quote_spanned!(f.span()=>
+                #[serde(flatten, skip_serializing_if = "Option::is_none")]
                 pub #name: std::option::Option<#ty>
             ))
         } else if strip_optional_wrapper_if_present(f).is_some() {
-            optional_fields.push(quote_spanned!(f.span()=> pub #name: #ty))
+            optional_fields.push(quote_spanned!(f.span()=>
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub #name: #ty
+            ))
         } else {
-            optional_fields.push(quote_spanned!(f.span()=> pub #name: std::option::Option<#ty>))
+            optional_fields.push(quote_spanned!(f.span()=>
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub #name: std::option::Option<#ty>
+            ))
         }
     }
 
     quote! {
-        #(
-            #[serde(skip_serializing_if = "Option::is_none")]
-            #optional_fields
-        ),*
+        #(#optional_fields),*
     }
 }
 
 fn make_subcommand_ty(ty: &Type) -> Type {
-    if let Type::Path(path) = ty {
-        let ident = path
-            .path
-            .require_ident()
-            .expect("Expected subcommand type to be bare identifier.");
-        let new_ident = get_config_ident(ident);
-        Type::Path(TypePath {
+    make_config_ty(ty).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/**
+Get the config type for a nested (subcommand or flattened) type, e.g. `Foo` -> `FooConfig`, or
+`crate::opts::Foo` -> `crate::opts::FooConfig`.
+*/
+fn make_config_ty(ty: &Type) -> Result<Type, syn::Error> {
+    if let Type::Path(TypePath {
+        qself: None, path, ..
+    }) = ty
+        && let Some(last) = path.segments.last()
+        && last.arguments.is_none()
+    {
+        let mut path = path.clone();
+        let last = path
+            .segments
+            .last_mut()
+            .expect("Checked that the path has a last segment.");
+        last.ident = get_config_ident(&last.ident);
+        return Ok(Type::Path(TypePath {
             attrs: Vec::new(),
             qself: None,
-            path: syn::Path::from(PathSegment::from(new_ident)),
-        })
-    } else {
-        panic!("Expected the subcommand type to be a bare identifier type.");
+            path,
+        }));
     }
+    Err(syn::Error::new_spanned(
+        ty,
+        "clap_config: expected a nested (subcommand or flattened) type to be a plain type path \
+         without generics, e.g. `Foo` or `crate::opts::Foo`.",
+    ))
 }
 
 fn get_config_ident(ident: &Ident) -> Ident {
@@ -287,6 +336,17 @@ fn struct_merge_method(config_ident: &Ident, fields: &Punctuated<Field, Comma>) 
                         config_value.unwrap_or_else(|| #default_expr)
                     };
                 }
+            }
+        } else if match is_flatten_field(f) {
+            Ok(b) => b,
+            Err(e) => return e.into_compile_error(),
+        } {
+            // Flattened args share our `ArgMatches`, so pass them through to be consumed.
+            quote_spanned! {span=>
+                let #name: #ty = <#ty>::__clap_config_from_merged_matches(
+                    __clap_matches,
+                    __clap_config.as_mut().map(|c| ::std::mem::take(&mut c.#name)),
+                );
             }
         } else if is_subcommand_field(f).expect("Failed to check if field is subcommand.") {
             if let Some(stripped_ty) = strip_optional_wrapper_if_present(f) {
@@ -398,6 +458,16 @@ fn struct_merge_method(config_ident: &Ident, fields: &Punctuated<Field, Comma>) 
     quote! {
         pub fn from_merged(
             mut __clap_matches: clap::ArgMatches,
+            __clap_config: ::std::option::Option<#config_ident>
+        ) -> Self {
+            Self::__clap_config_from_merged_matches(&mut __clap_matches, __clap_config)
+        }
+
+        /// Implementation of `from_merged()` that consumes values from borrowed matches, so that
+        /// `#[clap(flatten)]`ed structs can share their parent's `ArgMatches`.
+        #[doc(hidden)]
+        pub fn __clap_config_from_merged_matches(
+            __clap_matches: &mut clap::ArgMatches,
             mut __clap_config: ::std::option::Option<#config_ident>
         ) -> Self {
 
@@ -466,7 +536,13 @@ fn struct_config_merge_method(fields: &Punctuated<Field, Comma>) -> TokenStream 
             Ok(b) => b,
             Err(e) => return Some(e.into_compile_error()),
         };
-        Some(if is_subcommand {
+        let is_flatten = match is_flatten_field(f) {
+            Ok(b) => b,
+            Err(e) => return Some(e.into_compile_error()),
+        };
+        Some(if is_flatten {
+            quote_spanned!(f.span()=> #name: self.#name.merge(fallback.#name),)
+        } else if is_subcommand {
             nested_config_merge(f.span(), name)
         } else {
             quote_spanned!(f.span()=> #name: self.#name.or(fallback.#name),)
@@ -622,6 +698,32 @@ fn is_subcommand_field(f: &Field) -> Result<bool, syn::Error> {
     }
 
     Ok(is_subcommand)
+}
+
+/**
+Returns whether the field has a `#[clap(flatten)]` or `#[command(flatten)]` attribute.
+
+Errors for `Option<T>` flattened fields, which aren't supported yet.
+*/
+fn is_flatten_field(f: &Field) -> Result<bool, syn::Error> {
+    for attr in f.attrs.iter() {
+        if attr.path().is_ident("clap") || attr.path().is_ident("command") {
+            for meta in attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)? {
+                if let Meta::Path(path) = meta
+                    && path.is_ident("flatten")
+                {
+                    if strip_optional_wrapper_if_present(f).is_some() {
+                        return Err(syn::Error::new_spanned(
+                            &f.ty,
+                            "clap_config doesn't support `Option<T>` flattened fields yet.",
+                        ));
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Check whether the user has asked us to skip generating/checking the config for this field.

@@ -49,23 +49,32 @@ general one before merging with the CLI args:
 let opts = Opts::from_merged(matches, Some(specific_config.merge(general_config)));
 ```
 
-### Config-only fields
+### Flattened args
 
-Fields marked `#[clap(skip)]` (or `#[arg(skip)]`) aren't CLI args, so they can only be set in the
-config file. If they aren't set there, they use the `skip = <expr>` value if provided, otherwise
-`Default::default()`. Add `#[clap_config(skip)]` as well to leave them out of the config entirely.
-
-### Layering configs
-
-The generated config struct has a `merge()` method, which takes values from `self` and falls back to
-values from another config. Subcommand configs are merged recursively; all other values (including
-`Vec`s and maps) are replaced rather than combined. Use this to layer a more specific config over a
-general one before merging with the CLI args:
+Fields marked `#[clap(flatten)]` (or `#[command(flatten)]`) are supported if the flattened type also
+derives `ClapConfig`. Like on the CLI, their fields are flattened into the parent's config, so you can
+share a group of args (and their config keys) between multiple subcommands:
 
 ```rust,ignore
-// CLI args > specific config > general config > clap defaults.
-let opts = Opts::from_merged(matches, Some(specific_config.merge(general_config)));
+#[derive(ClapConfig, Args, Debug)]
+pub struct SharedOptions {
+    #[clap(long)]
+    shared_flag: Option<String>,
+}
+
+#[derive(ClapConfig, Parser, Debug)]
+pub struct SubcommandOptions {
+    #[clap(flatten)]
+    shared: SharedOptions,
+}
 ```
+
+```yaml
+# Config for `SubcommandOptions`, `shared_flag` isn't nested under `shared`.
+shared_flag: value
+```
+
+`Option<T>` flattened fields aren't supported yet.
 
 ## Todos
 
